@@ -166,6 +166,20 @@ fn is_sha256_hex(s: &str) -> bool {
 /// 通道/平台串档（`ChannelMismatch`、缺 `pkgUrl`）也算这一源不可用而继续退 ——
 /// 那种情况多半是某一边的 CDN 缓存串了档，另一源往往是好的。
 pub fn fetch_release_info(channel: Channel) -> Result<ReleaseInfo, UpdateError> {
+    // GitHub's /releases/latest endpoint excludes prereleases. Windows beta
+    // installations opt into the public beta feed through their built-in version.
+    if channel == Channel::Stable
+        && Artifact::current() == Artifact::Exe
+        && super::version::local().is_some_and(|v| v.pre.as_str().split('.').next() == Some("beta"))
+    {
+        let text = http_get_text(
+            "https://api.github.com/repos/young8290/Moodflow/releases?per_page=30",
+            METADATA_TIMEOUT,
+            2 * 1024 * 1024,
+        )
+        .map_err(UpdateError::Network)?;
+        return windows_beta_release(&text);
+    }
     let urls = channel.metadata_urls();
     let mut last_err: Option<UpdateError> = None;
 
@@ -190,6 +204,79 @@ pub fn fetch_release_info(channel: Channel) -> Result<ReleaseInfo, UpdateError> 
         || Err(UpdateError::Network("没有可用的更新源".to_string())),
         Err,
     )
+}
+
+/// Select the newest published Windows beta or stable version. Ignore unrelated
+/// platform previews, drafts and incomplete assets. The API supplies the digest
+/// and byte length of the actual uploaded asset, not an unchecked download URL.
+fn windows_beta_release(text: &str) -> Result<ReleaseInfo, UpdateError> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        draft: bool,
+        prerelease: bool,
+        published_at: Option<String>,
+        assets: Vec<Asset>,
+    }
+    #[derive(Deserialize)]
+    struct Asset {
+        name: String,
+        state: String,
+        size: u64,
+        digest: Option<String>,
+        browser_download_url: String,
+    }
+    let releases: Vec<Release> = serde_json::from_str(text)
+        .map_err(|e| UpdateError::InvalidMetadata(format!("版本列表解析失败：{e}")))?;
+    let newest = releases
+        .into_iter()
+        .filter_map(|release| {
+            let version = super::version::parse(&release.tag_name)?;
+            if release.draft
+                || release.tag_name != format!("v{version}")
+                || !version.build.is_empty()
+            {
+                return None;
+            }
+            let beta = version.pre.as_str().split('.').next() == Some("beta");
+            if (release.prerelease && !beta) || (!release.prerelease && !version.pre.is_empty()) {
+                return None;
+            }
+            let published_at = release.published_at?;
+            let prefix = format!(
+                "https://github.com/young8290/Moodflow/releases/download/{}",
+                release.tag_name
+            );
+            let name = format!("Moodflow-Setup-{version}.exe");
+            let asset = release.assets.iter().find(|asset| {
+                asset.name == name
+                    && asset.state == "uploaded"
+                    && asset.browser_download_url == format!("{prefix}/{name}")
+            })?;
+            let sha = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+            let notes = format!("Moodflow-{version}-Release.md");
+            let notes_url = release
+                .assets
+                .iter()
+                .find(|asset| {
+                    asset.name == notes
+                        && asset.state == "uploaded"
+                        && asset.browser_download_url == format!("{prefix}/{notes}")
+                })
+                .map_or("", |asset| asset.browser_download_url.as_str());
+            let metadata = serde_json::json!({
+                "version": version.to_string(), "tag": release.tag_name, "channel": "stable",
+                "exeUrl": asset.browser_download_url, "sha256": sha, "size": asset.size,
+                "publishedAt": published_at, "releaseNotesUrl": notes_url,
+            });
+            let info =
+                parse_latest_json(&metadata.to_string(), Channel::Stable, Artifact::Exe).ok()?;
+            Some((version, info))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b));
+    newest.map(|(_, info)| info).ok_or_else(|| {
+        UpdateError::InvalidMetadata("没有已发布且完整的 Windows 测试版或正式版".into())
+    })
 }
 
 /// 从单个地址取回并解析元数据。
@@ -223,6 +310,7 @@ fn http_get_text(url: &str, timeout: Duration, max_bytes: usize) -> Result<Strin
         .redirects(3)
         .build()
         .get(url)
+        .set("User-Agent", "Moodflow-Update")
         // CDN 缓存可能滞后于刚上传的元数据，显式绕开
         .set("Cache-Control", "no-cache")
         .call()
@@ -242,6 +330,46 @@ fn http_get_text(url: &str, timeout: Duration, max_bytes: usize) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_feed_selects_newest_complete_windows_release() {
+        let release = |version: &str, draft: bool, prerelease: bool| {
+            let name = format!("Moodflow-Setup-{version}.exe");
+            serde_json::json!({
+                "tag_name": format!("v{version}"), "draft": draft, "prerelease": prerelease,
+                "published_at": "2026-01-01T00:00:00Z",
+                "assets": [{"name": name, "state": "uploaded", "size": 123,
+                    "digest": format!("sha256:{}", "a".repeat(64)),
+                    "browser_download_url": format!("https://github.com/young8290/Moodflow/releases/download/v{version}/{name}") }]
+            })
+        };
+        let mut bad = release("1.0.0-beta.9", false, true);
+        bad["assets"][0]["digest"] = serde_json::Value::Null;
+        let mut foreign = release("1.0.0-beta.8", false, true);
+        foreign["assets"][0]["browser_download_url"] =
+            serde_json::json!("https://example.org/evil.exe");
+        let list = serde_json::json!([
+            release("1.0.0-beta.1", false, true),
+            release("1.0.0-beta.10", true, true),
+            release("2.0.0-linux.test1", false, true),
+            bad,
+            foreign,
+            release("1.0.0-beta.2", false, true),
+            release("0.9.0", false, false)
+        ]);
+        let selected = windows_beta_release(&list.to_string()).unwrap();
+        assert_eq!(selected.version, "1.0.0-beta.2");
+        assert_eq!(selected.sha256, "a".repeat(64));
+        assert!(windows_beta_release("[]").is_err());
+        let promoted = serde_json::json!([
+            release("1.0.0-beta.2", false, true),
+            release("1.0.0", false, false)
+        ]);
+        assert_eq!(
+            windows_beta_release(&promoted.to_string()).unwrap().version,
+            "1.0.0"
+        );
+    }
 
     fn valid_json(channel: &str) -> String {
         format!(
