@@ -183,7 +183,10 @@ pub fn fetch_release_info(channel: Channel) -> Result<ReleaseInfo, UpdateError> 
         return match api {
             Ok(info) => Ok(info),
             Err(error) => {
-                tracing::warn!("GitHub API 更新源不可用，尝试公共发行订阅：{}", error.user_message());
+                tracing::warn!(
+                    "GitHub API 更新源不可用，尝试公共发行订阅：{}",
+                    error.user_message()
+                );
                 fetch_windows_release_feed()
             }
         };
@@ -300,12 +303,16 @@ fn windows_release_feed_versions(text: &str) -> Result<Vec<semver::Version>, Upd
         .children()
         .filter(|node| node.has_tag_name((ATOM, "entry")))
         .flat_map(|entry| entry.children())
-        .filter(|node| node.has_tag_name((ATOM, "link")) && node.attribute("rel") == Some("alternate"))
+        .filter(|node| {
+            node.has_tag_name((ATOM, "link")) && node.attribute("rel") == Some("alternate")
+        })
         .filter_map(|node| {
             let raw = node.attribute("href")?.strip_prefix(&prefix)?;
             let version = semver::Version::parse(raw).ok()?;
             let beta = version.pre.as_str().split('.').next() == Some("beta");
-            (version.build.is_empty() && (version.pre.is_empty() || beta) && version.to_string() == raw)
+            (version.build.is_empty()
+                && (version.pre.is_empty() || beta)
+                && version.to_string() == raw)
                 .then_some(version)
         })
         .collect();
@@ -314,7 +321,10 @@ fn windows_release_feed_versions(text: &str) -> Result<Vec<semver::Version>, Upd
     Ok(versions)
 }
 
-fn release_feed_metadata(text: &str, version: &semver::Version) -> Result<ReleaseInfo, UpdateError> {
+fn release_feed_metadata(
+    text: &str,
+    version: &semver::Version,
+) -> Result<ReleaseInfo, UpdateError> {
     let info = parse_latest_json(text, Channel::Stable, Artifact::Exe)?;
     let tag = format!("v{version}");
     let prefix = format!("{WINDOWS_RELEASES}/download/{tag}");
@@ -324,14 +334,20 @@ fn release_feed_metadata(text: &str, version: &semver::Version) -> Result<Releas
         || (!info.release_notes_url.is_empty()
             && info.release_notes_url != format!("{prefix}/Moodflow-{version}-Release.md"))
     {
-        return Err(UpdateError::InvalidMetadata("公开发行资产与版本不匹配".into()));
+        return Err(UpdateError::InvalidMetadata(
+            "公开发行资产与版本不匹配".into(),
+        ));
     }
     Ok(info)
 }
 
 fn fetch_windows_release_feed() -> Result<ReleaseInfo, UpdateError> {
-    let text = http_get_text(&format!("{WINDOWS_RELEASES}.atom"), METADATA_TIMEOUT, 2 * 1024 * 1024)
-        .map_err(UpdateError::Network)?;
+    let text = http_get_text(
+        &format!("{WINDOWS_RELEASES}.atom"),
+        METADATA_TIMEOUT,
+        2 * 1024 * 1024,
+    )
+    .map_err(UpdateError::Network)?;
     for version in windows_release_feed_versions(&text)? {
         let url = format!("{WINDOWS_RELEASES}/download/v{version}/latest.json");
         if let Ok(text) = http_get_text(&url, METADATA_TIMEOUT, MAX_METADATA_BYTES) {
@@ -340,7 +356,9 @@ fn fetch_windows_release_feed() -> Result<ReleaseInfo, UpdateError> {
             }
         }
     }
-    Err(UpdateError::InvalidMetadata("公开发行订阅没有完整的 Windows 更新资产".into()))
+    Err(UpdateError::InvalidMetadata(
+        "公开发行订阅没有完整的 Windows 更新资产".into(),
+    ))
 }
 
 /// 从单个地址取回并解析元数据。
@@ -446,7 +464,10 @@ mod tests {
           <entry><link rel="alternate" href="https://github.com/young8290/Moodflow/releases/tag/v1.0.0-beta.99?x=1"/></entry>
         </feed>"#;
         let versions = windows_release_feed_versions(atom).unwrap();
-        assert_eq!(versions.iter().map(ToString::to_string).collect::<Vec<_>>(), ["1.0.0-beta.10", "1.0.0-beta.2"]);
+        assert_eq!(
+            versions.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["1.0.0-beta.10", "1.0.0-beta.2"]
+        );
         let version = &versions[0];
         let tag = format!("v{version}");
         let prefix = format!("{WINDOWS_RELEASES}/download/{tag}");
@@ -454,7 +475,12 @@ mod tests {
             "channel":"stable", "sha256":"a".repeat(64), "size":123,
             "exeUrl":format!("{prefix}/Moodflow-Setup-{version}.exe"),
             "releaseNotesUrl":format!("{prefix}/Moodflow-{version}-Release.md")});
-        assert_eq!(release_feed_metadata(&metadata.to_string(), version).unwrap().version, version.to_string());
+        assert_eq!(
+            release_feed_metadata(&metadata.to_string(), version)
+                .unwrap()
+                .version,
+            version.to_string()
+        );
         metadata["exeUrl"] = serde_json::json!("https://example.org/evil.exe");
         assert!(release_feed_metadata(&metadata.to_string(), version).is_err());
         assert!(windows_release_feed_versions("<html/>").is_err());
