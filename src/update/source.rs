@@ -350,10 +350,10 @@ fn fetch_windows_release_feed() -> Result<ReleaseInfo, UpdateError> {
     .map_err(UpdateError::Network)?;
     for version in windows_release_feed_versions(&text)? {
         let url = format!("{WINDOWS_RELEASES}/download/v{version}/latest.json");
-        if let Ok(text) = http_get_text(&url, METADATA_TIMEOUT, MAX_METADATA_BYTES) {
-            if let Ok(info) = release_feed_metadata(&text, &version) {
-                return Ok(info);
-            }
+        if let Ok(text) = http_get_text(&url, METADATA_TIMEOUT, MAX_METADATA_BYTES)
+            && let Ok(info) = release_feed_metadata(&text, &version)
+        {
+            return Ok(info);
         }
     }
     Err(UpdateError::InvalidMetadata(
