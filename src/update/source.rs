@@ -17,6 +17,7 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTES_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const MAX_NOTES_BYTES: usize = 256 * 1024;
+const WINDOWS_RELEASES: &str = "https://github.com/young8290/Moodflow/releases";
 
 /// `latest.json` / `latest-dev.json` 的线上结构（camelCase）。
 #[derive(Debug, Deserialize)]
@@ -172,13 +173,20 @@ pub fn fetch_release_info(channel: Channel) -> Result<ReleaseInfo, UpdateError> 
         && Artifact::current() == Artifact::Exe
         && super::version::local().is_some_and(|v| v.pre.as_str().split('.').next() == Some("beta"))
     {
-        let text = http_get_text(
+        let api = http_get_text(
             "https://api.github.com/repos/young8290/Moodflow/releases?per_page=30",
             METADATA_TIMEOUT,
             2 * 1024 * 1024,
         )
-        .map_err(UpdateError::Network)?;
-        return windows_beta_release(&text);
+        .map_err(UpdateError::Network)
+        .and_then(|text| windows_beta_release(&text));
+        return match api {
+            Ok(info) => Ok(info),
+            Err(error) => {
+                tracing::warn!("GitHub API 更新源不可用，尝试公共发行订阅：{}", error.user_message());
+                fetch_windows_release_feed()
+            }
+        };
     }
     let urls = channel.metadata_urls();
     let mut last_err: Option<UpdateError> = None;
@@ -243,10 +251,7 @@ fn windows_beta_release(text: &str) -> Result<ReleaseInfo, UpdateError> {
                 return None;
             }
             let published_at = release.published_at?;
-            let prefix = format!(
-                "https://github.com/young8290/Moodflow/releases/download/{}",
-                release.tag_name
-            );
+            let prefix = format!("{WINDOWS_RELEASES}/download/{}", release.tag_name);
             let name = format!("Moodflow-Setup-{version}.exe");
             let asset = release.assets.iter().find(|asset| {
                 asset.name == name
@@ -277,6 +282,65 @@ fn windows_beta_release(text: &str) -> Result<ReleaseInfo, UpdateError> {
     newest.map(|(_, info)| info).ok_or_else(|| {
         UpdateError::InvalidMetadata("没有已发布且完整的 Windows 测试版或正式版".into())
     })
+}
+
+/// The public Atom feed is also accessible when the unauthenticated REST API
+/// rate limit on a shared IP is exhausted. Only exact release links are used;
+/// installation metadata still comes from that release's own HTTPS asset.
+fn windows_release_feed_versions(text: &str) -> Result<Vec<semver::Version>, UpdateError> {
+    const ATOM: &str = "http://www.w3.org/2005/Atom";
+    let doc = roxmltree::Document::parse(text)
+        .map_err(|e| UpdateError::InvalidMetadata(format!("公开发行订阅解析失败：{e}")))?;
+    let root = doc.root_element();
+    if !root.has_tag_name((ATOM, "feed")) {
+        return Err(UpdateError::InvalidMetadata("无效的公开发行订阅".into()));
+    }
+    let prefix = format!("{WINDOWS_RELEASES}/tag/v");
+    let mut versions: Vec<_> = root
+        .children()
+        .filter(|node| node.has_tag_name((ATOM, "entry")))
+        .flat_map(|entry| entry.children())
+        .filter(|node| node.has_tag_name((ATOM, "link")) && node.attribute("rel") == Some("alternate"))
+        .filter_map(|node| {
+            let raw = node.attribute("href")?.strip_prefix(&prefix)?;
+            let version = semver::Version::parse(raw).ok()?;
+            let beta = version.pre.as_str().split('.').next() == Some("beta");
+            (version.build.is_empty() && (version.pre.is_empty() || beta) && version.to_string() == raw)
+                .then_some(version)
+        })
+        .collect();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions.dedup();
+    Ok(versions)
+}
+
+fn release_feed_metadata(text: &str, version: &semver::Version) -> Result<ReleaseInfo, UpdateError> {
+    let info = parse_latest_json(text, Channel::Stable, Artifact::Exe)?;
+    let tag = format!("v{version}");
+    let prefix = format!("{WINDOWS_RELEASES}/download/{tag}");
+    if info.version != version.to_string()
+        || info.tag != tag
+        || info.download_url != format!("{prefix}/Moodflow-Setup-{version}.exe")
+        || (!info.release_notes_url.is_empty()
+            && info.release_notes_url != format!("{prefix}/Moodflow-{version}-Release.md"))
+    {
+        return Err(UpdateError::InvalidMetadata("公开发行资产与版本不匹配".into()));
+    }
+    Ok(info)
+}
+
+fn fetch_windows_release_feed() -> Result<ReleaseInfo, UpdateError> {
+    let text = http_get_text(&format!("{WINDOWS_RELEASES}.atom"), METADATA_TIMEOUT, 2 * 1024 * 1024)
+        .map_err(UpdateError::Network)?;
+    for version in windows_release_feed_versions(&text)? {
+        let url = format!("{WINDOWS_RELEASES}/download/v{version}/latest.json");
+        if let Ok(text) = http_get_text(&url, METADATA_TIMEOUT, MAX_METADATA_BYTES) {
+            if let Ok(info) = release_feed_metadata(&text, &version) {
+                return Ok(info);
+            }
+        }
+    }
+    Err(UpdateError::InvalidMetadata("公开发行订阅没有完整的 Windows 更新资产".into()))
 }
 
 /// 从单个地址取回并解析元数据。
@@ -369,6 +433,31 @@ mod tests {
             windows_beta_release(&promoted.to_string()).unwrap().version,
             "1.0.0"
         );
+    }
+
+    #[test]
+    fn atom_fallback_uses_only_matching_release_links_and_assets() {
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+          <entry><link rel="alternate" href="https://github.com/young8290/Moodflow/releases/tag/v1.0.0-beta.2"/></entry>
+          <entry><link rel="alternate" href="https://github.com/young8290/Moodflow/releases/tag/v1.0.0-beta.10"/></entry>
+          <entry><link rel="alternate" href="https://github.com/young8290/Moodflow/releases/tag/v1.0.0-beta.2"/></entry>
+          <entry><link rel="alternate" href="https://example.org/releases/tag/v9.0.0"/></entry>
+          <entry><link rel="alternate" href="https://github.com/young8290/Moodflow/releases/tag/v2.0.0-linux.test1"/></entry>
+          <entry><link rel="alternate" href="https://github.com/young8290/Moodflow/releases/tag/v1.0.0-beta.99?x=1"/></entry>
+        </feed>"#;
+        let versions = windows_release_feed_versions(atom).unwrap();
+        assert_eq!(versions.iter().map(ToString::to_string).collect::<Vec<_>>(), ["1.0.0-beta.10", "1.0.0-beta.2"]);
+        let version = &versions[0];
+        let tag = format!("v{version}");
+        let prefix = format!("{WINDOWS_RELEASES}/download/{tag}");
+        let mut metadata = serde_json::json!({"version":version.to_string(), "tag":tag,
+            "channel":"stable", "sha256":"a".repeat(64), "size":123,
+            "exeUrl":format!("{prefix}/Moodflow-Setup-{version}.exe"),
+            "releaseNotesUrl":format!("{prefix}/Moodflow-{version}-Release.md")});
+        assert_eq!(release_feed_metadata(&metadata.to_string(), version).unwrap().version, version.to_string());
+        metadata["exeUrl"] = serde_json::json!("https://example.org/evil.exe");
+        assert!(release_feed_metadata(&metadata.to_string(), version).is_err());
+        assert!(windows_release_feed_versions("<html/>").is_err());
     }
 
     fn valid_json(channel: &str) -> String {
