@@ -2270,6 +2270,9 @@ hint = "在候选列表中移动选中项"
 value = "arrows"
 label = "方向键 ↑ ↓"
 [[items.options]]
+value = "left_right"
+label = "左右方向键 ← →"
+[[items.options]]
 value = "tab"
 label = "Tab / Shift+Tab"
 

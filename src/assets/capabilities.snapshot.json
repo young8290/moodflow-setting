@@ -1569,6 +1569,7 @@
     {
       "default": [
         "arrows",
+        "left_right",
         "tab"
       ],
       "key": "keys.highlight_keys",

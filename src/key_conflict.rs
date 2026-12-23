@@ -115,6 +115,7 @@ pub fn key_symbol(key: &str) -> &str {
         "brackets" => "[ ]",
         "tab" => "Tab/Shift+Tab",
         "arrows" => "方向键 ↑↓",
+        "left_right" => "方向键 ←→",
         "pageupdown" => "PageUp/PageDown",
         "lrshift" => "左/右 Shift",
         "lrctrl" => "左/右 Ctrl",
@@ -288,6 +289,7 @@ const CANDIDATE_GROUP_KEYS: &[(&str, &[&str])] = &[
     ("shift_tab", &["tab", "shift+tab"]),
     ("tab", &["tab", "shift+tab"]),
     ("arrows", &["up", "down"]),
+    ("left_right", &["left", "right"]),
     ("lrshift", &["lshift", "rshift"]),
     ("lrctrl", &["lctrl", "rctrl"]),
 ];

@@ -7792,7 +7792,7 @@ mod tests {
             "keys": {
                 "select_key_groups": ["semicolon_quote"],
                 "page_keys": ["pageupdown", "minus_equal"],
-                "highlight_keys": ["arrows", "tab"],
+                "highlight_keys": ["arrows", "left_right", "tab"],
                 // 出厂为空 ⇒ 不占一行（列出来等于说这个功能占了键，而它没有）。
                 "select_char_keys": [],
                 // 组合键那批属于**另一张表**，不该混进来。
@@ -7822,12 +7822,13 @@ mod tests {
             !page.tokens.iter().any(|t| t == "minus_equal"),
             "组名混进了比对 token —— 它永远匹配不上任何显式键，等于这一组恒不标橙"
         );
-        // 高亮那组的 tab 展开成 tab + shift+tab（core 的 highlight_key_group_binds）。
-        assert!(
-            rows[2].tokens.iter().any(|t| t == "shift+tab"),
-            "高亮组漏了 shift+tab。实际: {:?}",
-            rows[2].tokens
-        );
+        for key in ["left", "right", "tab", "shift+tab"] {
+            assert!(
+                rows[2].tokens.iter().any(|t| t == key),
+                "高亮组漏了 {key}。实际: {:?}",
+                rows[2].tokens
+            );
+        }
     }
 
     /// ★★ 锁住四个「全局方案配置」对话框各落在哪种角标模式。
